@@ -9,6 +9,7 @@ from core.rplay import (
     RPlayAPI,
     RPlayAPIError,
     RPlayAuthError,
+    RPlayBrowserCheckError,
     RPlayConnectionError,
 )
 from models.rplay import CreatorStreamState
@@ -17,7 +18,7 @@ from models.rplay import CreatorStreamState
 @pytest.fixture(autouse=True)
 def _skip_token_renewal(monkeypatch):
     """These tests cover request handling, not JWT renewal (see test_token_refresh)."""
-    monkeypatch.setattr(RPlayAPI, "_ensure_valid_token", lambda self: None)
+    monkeypatch.setattr(RPlayAPI, "_ensure_valid_token", lambda self: True)
 
 
 @pytest.fixture
@@ -236,3 +237,62 @@ class TestTransientRetry:
         assert key == "my_stream_key"
         assert mock_get.call_count == 3
         assert mock_sleep.call_count == 2
+
+
+class TestGuestModeAndBrowserCheck:
+    """Tests for guest mode and RPlay browser-check detection."""
+
+    def test_livestreams_http_200_with_browser_check_header_raises(self, api):
+        mock_response = ok_response([])
+        mock_response.status_code = 200
+        mock_response.headers = {"x-browser-check": "required"}
+
+        with stub_get(api, return_value=mock_response):
+            with pytest.raises(RPlayBrowserCheckError, match="x-browser-check"):
+                api.get_livestream_status()
+
+    def test_key2_403_browser_check_header_raises_browser_check_error(self, api):
+        mock_response = ok_response({"code": "BROWSER_CHECK_REQUIRED"})
+        mock_response.status_code = 403
+        mock_response.headers = {"x-browser-check": "required"}
+
+        with stub_get(api, return_value=mock_response):
+            with pytest.raises(RPlayBrowserCheckError, match="/live/key2"):
+                api._get_stream_key()
+
+    def test_key2_403_browser_check_body_without_header_raises(self, api):
+        mock_response = ok_response({"code": "BROWSER_CHECK_REQUIRED"})
+        mock_response.status_code = 403
+        mock_response.headers = {}
+
+        with stub_get(api, return_value=mock_response):
+            with pytest.raises(RPlayBrowserCheckError):
+                api._get_stream_key()
+
+    def test_key2_401_and_403_messages_include_status_code(self, api):
+        for status in (401, 403):
+            mock_response = ok_response({})
+            mock_response.status_code = status
+            mock_response.headers = {}
+            with stub_get(api, return_value=mock_response):
+                with pytest.raises(
+                    RPlayAuthError, match=f"Authentication failed.*HTTP {status}"
+                ):
+                    api._get_stream_key()
+
+    def test_guest_stream_url_omits_empty_key2(self):
+        guest_api = RPlayAPI(base_url="https://api.rplay.live", auth_mode="guest")
+        url = guest_api.get_stream_url("creator123")
+        assert url == "https://api.rplay.live/live/stream/playlist.m3u8?creatorOid=creator123"
+        assert "key2" not in url
+
+    def test_guest_mode_skips_auth_and_key2_requests(self):
+        guest_api = RPlayAPI(base_url="https://api.rplay.live", auth_mode="guest")
+        with (
+            patch.object(guest_api._session, "post") as mock_post,
+            patch.object(guest_api._session, "get") as mock_get,
+        ):
+            guest_api.validate_credentials()
+            assert guest_api._get_stream_key() == ""
+        mock_post.assert_not_called()
+        mock_get.assert_not_called()

@@ -1,11 +1,14 @@
 """Environment settings model for rplay-live-dl."""
 
 import re
+from typing import Literal
 
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from core.constants import (
+    DEFAULT_AUTH_MODE,
     DEFAULT_DISK_CRITICAL_GB,
     DEFAULT_DISK_RECOVERY_MARGIN_GB,
     DEFAULT_DISK_REMINDER_SECONDS,
@@ -19,11 +22,13 @@ from core.constants import (
     DEFAULT_MERGE_MIN_FREE_DISK_GB,
     DEFAULT_MERGE_SPACE_MULTIPLIER,
     DEFAULT_MIN_FREE_DISK_GB,
+    DEFAULT_STARTUP_AUTH_EXIT_DELAY_SECONDS,
     DEFAULT_TOKEN_REFRESH_LEEWAY_SECONDS,
 )
 from models.notification import DEFAULT_EVENTS, NotificationKind
 
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+_VALID_AUTH_MODES = frozenset({"account", "guest"})
 _TRUTHY_BOOL_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSY_BOOL_VALUES = frozenset({"0", "false", "no", "off", ""})
 DISCORD_WEBHOOK_URL_PATTERN = re.compile(
@@ -37,10 +42,14 @@ _RETIRED_EVENTS = frozenset({"disk_recovered"})
 class EnvConfig(BaseSettings):
     """Settings loaded from environment variables and the .env file."""
 
+    auth_mode: Literal["account", "guest"] = Field(
+        default=DEFAULT_AUTH_MODE,
+        description="Authentication mode: 'account' uses REFRESH_TOKEN; 'guest' sends no credentials",
+    )
     user_oid: str = Field(
-        ...,
-        description="User's unique identifier (OID)",
-        min_length=1,
+        default=None,  # type: ignore[assignment]
+        validate_default=True,
+        description="User's unique identifier (OID); required in account mode",
     )
     auth_token: str = Field(
         default="",
@@ -49,12 +58,18 @@ class EnvConfig(BaseSettings):
     )
     refresh_token: str = Field(
         default="",
-        description="Required credential for acquiring and renewing access JWTs",
+        validate_default=True,
+        description="Required credential in account mode for acquiring and renewing access JWTs",
         repr=False,
     )
     token_refresh_leeway_seconds: int = Field(
         default=DEFAULT_TOKEN_REFRESH_LEEWAY_SECONDS,
         description="Refresh before key2 when the JWT has fewer seconds remaining",
+        ge=0,
+    )
+    startup_auth_exit_delay_seconds: int = Field(
+        default=DEFAULT_STARTUP_AUTH_EXIT_DELAY_SECONDS,
+        description="Seconds to wait before exiting on fatal startup auth/browser-check errors (0 disables)",
         ge=0,
     )
     interval: int = Field(
@@ -158,10 +173,27 @@ class EnvConfig(BaseSettings):
         hide_input_in_errors=True,
     )
 
+    @field_validator("auth_mode", mode="before")
+    @classmethod
+    def normalize_auth_mode(cls, v: object) -> str:
+        if v is None:
+            return DEFAULT_AUTH_MODE
+        normalized = str(v).strip().lower()
+        if not normalized:
+            return DEFAULT_AUTH_MODE
+        if normalized not in _VALID_AUTH_MODES:
+            raise ValueError(
+                f"AUTH_MODE must be one of {', '.join(sorted(_VALID_AUTH_MODES))}; "
+                f"got {v!r}"
+            )
+        return normalized
+
     @field_validator("refresh_token")
     @classmethod
     def validate_credentials(cls, v: str, info: ValidationInfo) -> str:
-        """Require REFRESH_TOKEN, and explain the removal of AUTH_TOKEN."""
+        """Require REFRESH_TOKEN in account mode, and explain the removal of AUTH_TOKEN."""
+        if info.data.get("auth_mode", DEFAULT_AUTH_MODE) == "guest":
+            return v
         if v:
             return v
         if info.data.get("auth_token"):
@@ -171,12 +203,17 @@ class EnvConfig(BaseSettings):
             )
         raise ValueError("Set REFRESH_TOKEN in .env")
 
-    @field_validator("user_oid")
+    @field_validator("user_oid", mode="before")
     @classmethod
-    def validate_user_oid(cls, v: str) -> str:
-        if not v.strip():
+    def validate_user_oid(cls, v: object, info: ValidationInfo) -> str:
+        if info.data.get("auth_mode", DEFAULT_AUTH_MODE) == "guest":
+            return "" if v is None else str(v).strip()
+        if v is None:
+            raise PydanticCustomError("missing", "Field required")
+        normalized = str(v).strip()
+        if not normalized:
             raise ValueError("USER_OID cannot be empty or whitespace")
-        return v.strip()
+        return normalized
 
     @field_validator("log_level", mode="after")
     @classmethod

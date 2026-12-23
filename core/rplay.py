@@ -4,7 +4,7 @@ import base64
 import json
 import math
 import time
-from typing import Callable, List
+from typing import Callable, List, Literal
 from urllib.parse import urlencode
 
 import requests
@@ -17,6 +17,7 @@ from tenacity import (
 )
 
 from core.constants import (
+    DEFAULT_AUTH_MODE,
     DEFAULT_HTTP_HEADERS,
     DEFAULT_MAX_RETRIES,
     DEFAULT_REQUEST_TIMEOUT,
@@ -31,6 +32,7 @@ __all__ = [
     "RPlayAPI",
     "RPlayAPIError",
     "RPlayAuthError",
+    "RPlayBrowserCheckError",
     "RPlayConnectionError",
 ]
 
@@ -41,6 +43,10 @@ class RPlayAPIError(Exception):
 
 class RPlayAuthError(RPlayAPIError):
     pass
+
+
+class RPlayBrowserCheckError(RPlayAPIError):
+    """Raised when RPlay gates an endpoint behind a browser check (Turnstile)."""
 
 
 class RPlayConnectionError(RPlayAPIError):
@@ -55,21 +61,41 @@ class _RetryableStatusCodeError(Exception):
         super().__init__(f"HTTP {status_code}")
 
 
+def _is_browser_check_required(response: requests.Response) -> bool:
+    """Detect RPlay's browser-check gate without exposing response bodies."""
+    headers = getattr(response, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        marker = headers.get("x-browser-check")
+        if isinstance(marker, str) and marker.strip().lower() == "required":
+            return True
+    if getattr(response, "status_code", None) == 403:
+        try:
+            data = response.json()
+        except Exception:
+            return False
+        if isinstance(data, dict) and data.get("code") == "BROWSER_CHECK_REQUIRED":
+            return True
+    return False
+
+
 class RPlayAPI:
     def __init__(
         self,
         base_url: str,
-        user_oid: str,
-        refresh_token: str,
+        user_oid: str = "",
+        refresh_token: str = "",
         token_refresh_leeway_seconds: int = DEFAULT_TOKEN_REFRESH_LEEWAY_SECONDS,
+        auth_mode: Literal["account", "guest"] = DEFAULT_AUTH_MODE,
     ) -> None:
         refresh_token = refresh_token.strip()
         self.base_url = base_url.rstrip("/")
         self.user_oid = user_oid
+        self.auth_mode: Literal["account", "guest"] = auth_mode
         self.auth_token = ""
         self.refresh_token = refresh_token
         self.token_refresh_leeway_seconds = token_refresh_leeway_seconds
         self._token_expires_at: float | None = None
+        self._refresh_rotation_warned = False
         self.headers = DEFAULT_HTTP_HEADERS.copy()
         self.logger = setup_logger("RPlayAPI")
         self._session = requests.Session()
@@ -144,6 +170,9 @@ class RPlayAPI:
         except RPlayAuthError:
             raise
 
+        except RPlayBrowserCheckError:
+            raise
+
         except Exception as exc:
             self.logger.exception(
                 f"Unexpected error while fetching livestream status: {exc}"
@@ -156,27 +185,31 @@ class RPlayAPI:
             headers=self.headers,
             timeout=DEFAULT_REQUEST_TIMEOUT,
         )
+        if _is_browser_check_required(response):
+            raise RPlayBrowserCheckError(
+                "RPlay requires a browser check for /live/livestreams (x-browser-check: required)"
+            )
         if response.status_code in (401, 403):
             raise RPlayAuthError(
-                "Authentication failed while fetching livestream status"
+                f"Authentication failed while fetching livestream status (HTTP {response.status_code})"
             )
         if response.status_code in RETRY_STATUS_CODES:
             raise _RetryableStatusCodeError(response.status_code)
         response.raise_for_status()
         return [LiveStream(**stream) for stream in response.json()]
 
-    def get_stream_url(self, creator_oid: str, stream_key: str) -> str:
-        params = urlencode(
-            {
-                "creatorOid": creator_oid,
-                "key2": stream_key,
-            }
-        )
+    def get_stream_url(self, creator_oid: str, stream_key: str = "") -> str:
+        query = {"creatorOid": creator_oid}
+        if stream_key:
+            query["key2"] = stream_key
+        params = urlencode(query)
 
         return f"{self.base_url}/live/stream/playlist.m3u8?{params}"
 
     def validate_credentials(self) -> None:
         """Check REFRESH_TOKEN and USER_OID by fetching one stream key."""
+        if self.auth_mode == "guest":
+            return
         # key2 is the cheapest authenticated call, there is no health endpoint.
         self._get_stream_key()
 
@@ -203,8 +236,13 @@ class RPlayAPI:
                 "Token refresh returned an invalid or expired access token"
             ) from None
 
-    def _ensure_valid_token(self) -> None:
-        """Acquire a JWT on first use, then renew it only before key2 requests."""
+    def _ensure_valid_token(self) -> bool:
+        """Acquire a JWT on first use, then renew it only before key2 requests.
+
+        Returns True when a refresh occurred during this call.
+        """
+        if self.auth_mode == "guest":
+            return False
         remaining = (
             self._token_expires_at - time.time()
             if self._token_expires_at is not None
@@ -212,6 +250,8 @@ class RPlayAPI:
         )
         if remaining <= 0 or remaining < self.token_refresh_leeway_seconds:
             self._refresh_auth_token()
+            return True
+        return False
 
     def _refresh_auth_token(self) -> None:
         try:
@@ -257,21 +297,39 @@ class RPlayAPI:
             json={"requestorOid": self.user_oid},
             timeout=DEFAULT_REQUEST_TIMEOUT,
         )
+        if _is_browser_check_required(response):
+            raise RPlayBrowserCheckError(
+                "RPlay requires a browser check for token refresh (x-browser-check: required)"
+            )
         status_code = response.status_code
         if status_code in (401, 403):
             raise RPlayAuthError(
-                "Token refresh rejected. Update REFRESH_TOKEN and verify USER_OID."
+                f"Token refresh rejected (HTTP {status_code}). Update REFRESH_TOKEN and verify USER_OID."
             )
         if status_code in RETRY_STATUS_CODES:
             raise _RetryableStatusCodeError(status_code)
         response.raise_for_status()
         data = response.json()
+        if (
+            isinstance(data, dict)
+            and not self._refresh_rotation_warned
+            and isinstance(data.get("refreshToken"), str)
+            and data["refreshToken"].strip()
+            and data["refreshToken"].strip() != self.refresh_token
+        ):
+            self._refresh_rotation_warned = True
+            self.logger.warning(
+                "Token refresh response included a rotated refresh token; "
+                "automatic persistence is not implemented"
+            )
         token = data.get("accessToken") if isinstance(data, dict) else None
         if not isinstance(token, str) or not token.strip():
             raise RPlayAPIError("Invalid token refresh response: missing accessToken")
         return token.strip()
 
     def _get_stream_key(self) -> str:
+        if self.auth_mode == "guest":
+            return ""
         try:
             return self._build_retrying("Fetching stream key")(self._request_stream_key)
         except RPlayAPIError:
@@ -298,7 +356,7 @@ class RPlayAPI:
             if status in (401, 403):
                 # Caller logs expected auth failures (startup / monitor dedup).
                 raise RPlayAuthError(
-                    "Authentication failed. Please check your REFRESH_TOKEN and USER_OID."
+                    f"Authentication failed (HTTP {status}). Please check your REFRESH_TOKEN and USER_OID."
                 ) from None
             raise RPlayAPIError(f"Failed to get stream key: HTTP {status}") from None
 
@@ -308,22 +366,41 @@ class RPlayAPI:
             self.logger.error(msg)
             raise RPlayAPIError(msg) from None
 
-    def _request_stream_key(self) -> str:
-        """Renews the JWT before each retry if needed."""
-        self._ensure_valid_token()
+    def _fetch_stream_key_response(self) -> requests.Response:
         url = (
             f"{self.base_url}/live/key2?"
             f"lang=en&requestorOid={self.user_oid}&loginType=rplay"
         )
-        response = self._session.get(
+        return self._session.get(
             url,
             headers={**self.headers, "Authorization": self.auth_token},
             timeout=DEFAULT_REQUEST_TIMEOUT,
         )
+
+    def _request_stream_key(self) -> str:
+        """Renews the JWT before each retry if needed, and retries once on 401."""
+        refreshed = self._ensure_valid_token()
+        response = self._fetch_stream_key_response()
+        if _is_browser_check_required(response):
+            raise RPlayBrowserCheckError(
+                "RPlay requires a browser check for /live/key2 (x-browser-check: required)"
+            )
+        if response.status_code == 401 and not refreshed:
+            # Handle clock skew or server-side early revocation once per attempt.
+            self._refresh_auth_token()
+            response = self._fetch_stream_key_response()
+            if _is_browser_check_required(response):
+                raise RPlayBrowserCheckError(
+                    "RPlay requires a browser check for /live/key2 (x-browser-check: required)"
+                )
         status_code = response.status_code
-        if status_code in (401, 403):
+        if status_code == 401:
             raise RPlayAuthError(
-                "Authentication failed. Please check your REFRESH_TOKEN and USER_OID."
+                "Authentication failed (HTTP 401). Please check your REFRESH_TOKEN and USER_OID."
+            )
+        if status_code == 403:
+            raise RPlayAuthError(
+                "Authentication failed (HTTP 403). Access denied; please check your account status, REFRESH_TOKEN, and USER_OID."
             )
         if status_code in RETRY_STATUS_CODES:
             raise _RetryableStatusCodeError(status_code)

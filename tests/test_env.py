@@ -269,3 +269,39 @@ class TestMinFreeDiskGbEnv:
         message = str(exc_info.value)
         assert "Invalid environment configuration" in message
         assert "MIN_FREE_DISK_GB" in message
+
+
+class TestAuthModeAndExitDelay:
+    """Tests for AUTH_MODE and STARTUP_AUTH_EXIT_DELAY_SECONDS."""
+
+    @pytest.mark.parametrize("raw", ["guest", " GUEST ", "Guest"])
+    def test_guest_mode_allows_missing_credentials(self, no_dotenv_file, raw):
+        no_dotenv_file.setenv("AUTH_MODE", raw)
+        no_dotenv_file.delenv("USER_OID", raising=False)
+        no_dotenv_file.delenv("REFRESH_TOKEN", raising=False)
+        no_dotenv_file.setenv("AUTH_TOKEN", "legacy-ignored")
+
+        config = load_env()
+
+        assert config.auth_mode == "guest"
+        assert config.user_oid == ""
+        assert config.refresh_token == ""
+
+    def test_blank_auth_mode_defaults_to_account(self, valid_env, monkeypatch):
+        monkeypatch.setenv("AUTH_MODE", "   ")
+        assert load_env().auth_mode == "account"
+
+    def test_invalid_auth_mode_rejected(self, valid_env, monkeypatch):
+        monkeypatch.setenv("AUTH_MODE", "anonymous")
+        with pytest.raises(ValueError, match="AUTH_MODE"):
+            load_env()
+
+    @pytest.mark.parametrize("raw", ["0", "60", "300"])
+    def test_valid_startup_auth_exit_delay(self, valid_env, monkeypatch, raw):
+        monkeypatch.setenv("STARTUP_AUTH_EXIT_DELAY_SECONDS", raw)
+        assert load_env().startup_auth_exit_delay_seconds == int(raw)
+
+    def test_negative_startup_auth_exit_delay_rejected(self, valid_env, monkeypatch):
+        monkeypatch.setenv("STARTUP_AUTH_EXIT_DELAY_SECONDS", "-1")
+        with pytest.raises(ValueError, match="STARTUP_AUTH_EXIT_DELAY_SECONDS"):
+            load_env()
