@@ -1,7 +1,9 @@
 """Entry point for rplay-live-dl."""
 
 import logging
+import signal
 import sys
+import threading
 import tomllib
 from pathlib import Path
 
@@ -14,7 +16,12 @@ from core.env import EnvConfig, EnvConfigError, load_env
 from core.logger import cleanup_old_logs, configure_logging, setup_logger
 from core.notifications import STARTUP_AUTH_DETAIL, DiscordNotifier
 from core.orphan_recovery import recover_orphaned_sessions
-from core.rplay import RPlayAPI, RPlayAPIError, RPlayAuthError
+from core.rplay import (
+    RPlayAPI,
+    RPlayAPIError,
+    RPlayAuthError,
+    RPlayBrowserCheckError,
+)
 from core.scheduler import run_scheduler
 from models.notification import Notification, NotificationKind
 
@@ -87,6 +94,30 @@ def main() -> None:
         notifier.close()
 
 
+def _wait_before_fatal_exit(delay_seconds: int, logger: logging.Logger) -> None:
+    """Pause before exit so Docker restart policies do not hammer upstream APIs."""
+    if delay_seconds <= 0:
+        return
+    stop_event = threading.Event()
+    previous_handlers: dict[int, object] = {}
+
+    def _interrupt(signum: int, frame) -> None:
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        previous_handlers[sig] = signal.getsignal(sig)
+        signal.signal(sig, _interrupt)
+    try:
+        logger.warning(
+            f"Waiting {delay_seconds}s before exiting to avoid tight restart loops "
+            "(send SIGTERM/SIGINT to exit immediately)."
+        )
+        stop_event.wait(delay_seconds)
+    finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+
+
 def _run_application(
     env: EnvConfig, logger: logging.Logger, notifier: DiscordNotifier
 ) -> None:
@@ -129,26 +160,44 @@ def _run_application(
         user_oid=env.user_oid,
         refresh_token=env.refresh_token,
         token_refresh_leeway_seconds=env.token_refresh_leeway_seconds,
+        auth_mode=env.auth_mode,
     )
     try:
-        try:
-            api_client.validate_credentials()
-            logger.info("API credentials validated successfully")
-        except RPlayAuthError as exc:
-            notifier.notify(
-                Notification(NotificationKind.AUTH_FAILED, detail=STARTUP_AUTH_DETAIL)
+        if env.auth_mode == "guest":
+            logger.info(
+                "Running in guest mode (no login): account credentials are not sent. "
+                "Only public streams work when RPlay does not require a browser check."
             )
-            logger.error(
-                f"Authentication failed: {exc}. "
-                "Please update REFRESH_TOKEN and USER_OID in your .env file, then restart."
-            )
-            sys.exit(1)
-        except RPlayAPIError as exc:
-            # RPlayConnectionError is an RPlayAPIError, the monitor owns retries.
-            logger.warning(
-                f"Could not verify credentials due to API error "
-                f"(continuing; will retry while running): {exc}"
-            )
+        else:
+            try:
+                api_client.validate_credentials()
+                logger.info("API credentials validated successfully")
+            except RPlayBrowserCheckError as exc:
+                logger.error(
+                    f"Browser check required at startup: {exc}. "
+                    "RPlay blocked automated API access; your credentials were not necessarily rejected. "
+                    "Monitoring did not start."
+                )
+                _wait_before_fatal_exit(env.startup_auth_exit_delay_seconds, logger)
+                sys.exit(1)
+            except RPlayAuthError as exc:
+                notifier.notify(
+                    Notification(
+                        NotificationKind.AUTH_FAILED, detail=STARTUP_AUTH_DETAIL
+                    )
+                )
+                logger.error(
+                    f"Authentication failed: {exc}. "
+                    "Please update REFRESH_TOKEN and USER_OID in your .env file, then restart."
+                )
+                _wait_before_fatal_exit(env.startup_auth_exit_delay_seconds, logger)
+                sys.exit(1)
+            except RPlayAPIError as exc:
+                # RPlayConnectionError is an RPlayAPIError, the monitor owns retries.
+                logger.warning(
+                    f"Could not verify credentials due to API error "
+                    f"(continuing; will retry while running): {exc}"
+                )
 
         # Share the validated client so monitoring retains its acquired JWT.
         try:

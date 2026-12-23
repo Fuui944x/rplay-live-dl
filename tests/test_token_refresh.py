@@ -7,7 +7,13 @@ from unittest.mock import Mock, patch
 import pytest
 import requests
 
-from core.rplay import RPlayAPI, RPlayAPIError, RPlayAuthError, RPlayConnectionError
+from core.rplay import (
+    RPlayAPI,
+    RPlayAPIError,
+    RPlayAuthError,
+    RPlayBrowserCheckError,
+    RPlayConnectionError,
+)
 
 
 def access_token(exp: object = 1600) -> str:
@@ -223,3 +229,64 @@ def test_token_expiry_is_rechecked_before_a_key2_retry(api, clock):
     assert api._session.get.call_args.kwargs["headers"][
         "Authorization"
     ] == access_token(2300)
+
+
+def test_refresh_browser_check_is_not_retried(api):
+    blocked = response({"code": "BROWSER_CHECK_REQUIRED"}, status=403)
+    blocked.headers["x-browser-check"] = "required"
+    api._session.post.return_value = blocked
+    with pytest.raises(RPlayBrowserCheckError, match="x-browser-check"):
+        api.validate_credentials()
+    api._session.post.assert_called_once()
+    api._session.get.assert_not_called()
+
+
+def test_refresh_rotation_warns_without_leaking_token(api, caplog):
+    rotated = "rotated-secret-refresh-token"
+    api._session.post.return_value = response(
+        {"accessToken": access_token(), "refreshToken": rotated}
+    )
+    with caplog.at_level("WARNING", logger="RPlayAPI"):
+        api.validate_credentials()
+        api._refresh_auth_token()
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "rotated refresh token" in warnings[0]
+    assert rotated not in warnings[0]
+
+
+def test_key2_401_forces_one_refresh_and_retries(api, clock):
+    api.validate_credentials()
+    clock[0] = 1200  # still valid locally (400s left >= 300s leeway)
+    fresh = access_token(1800)
+    api._session.post.reset_mock()
+    api._session.get.reset_mock()
+    api._session.post.return_value = response({"accessToken": fresh})
+    api._session.get.side_effect = [
+        response({}, status=401),
+        response({"authKey": "recovered-key"}, status=200),
+    ]
+    assert api._get_stream_key() == "recovered-key"
+    assert api._session.post.call_count == 1
+    assert api._session.get.call_count == 2
+    assert api._session.get.call_args.kwargs["headers"]["Authorization"] == fresh
+
+
+def test_key2_401_after_fresh_refresh_does_not_loop(api):
+    api._session.get.return_value = response({}, status=401)
+    with pytest.raises(RPlayAuthError, match="HTTP 401"):
+        api.validate_credentials()
+    api._session.post.assert_called_once()
+    api._session.get.assert_called_once()
+
+
+def test_key2_403_does_not_force_refresh(api, clock):
+    api.validate_credentials()
+    clock[0] = 1200
+    api._session.post.reset_mock()
+    api._session.get.reset_mock()
+    api._session.get.return_value = response({}, status=403)
+    with pytest.raises(RPlayAuthError, match="HTTP 403"):
+        api._get_stream_key()
+    api._session.post.assert_not_called()
+    api._session.get.assert_called_once()

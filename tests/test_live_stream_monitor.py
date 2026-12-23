@@ -10,7 +10,13 @@ import pytest
 from core import health
 from core.config import ConfigError
 from core.live_stream_monitor import LiveStreamMonitor
-from core.rplay import RPlayAPI, RPlayAPIError, RPlayAuthError, RPlayConnectionError
+from core.rplay import (
+    RPlayAPI,
+    RPlayAPIError,
+    RPlayAuthError,
+    RPlayBrowserCheckError,
+    RPlayConnectionError,
+)
 from models.config import AppConfig, CreatorProfile
 from models.download import (
     DownloadSession,
@@ -924,6 +930,61 @@ class TestAuthErrorDedup:
         ]
         assert len(error_auth) == 2
         assert monitor._auth_error_notified is True
+
+    def test_repeat_browser_check_logs_error_once_without_auth_notification(
+        self, mock_read_config, mock_api, monitor, caplog
+    ):
+        """Browser check fails health, logs ERROR once per streak, and skips AUTH_FAILED."""
+        mock_read_config.return_value = _runtime_config([])
+        mock_api.get_livestream_status.side_effect = RPlayBrowserCheckError(
+            "x-browser-check: required"
+        )
+        monitor.notifier = MagicMock()
+
+        with caplog.at_level(logging.DEBUG, logger="Monitor"):
+            monitor.check_live_streams_and_start_download()
+            monitor.check_live_streams_and_start_download()
+
+        assert monitor.is_healthy is False
+        monitor.notifier.notify.assert_not_called()
+        error_logs = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.ERROR and "Browser check required" in r.getMessage()
+        ]
+        debug_logs = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.DEBUG and "Browser check required" in r.getMessage()
+        ]
+        assert len(error_logs) == 1
+        assert len(debug_logs) >= 1
+
+    def test_key2_browser_check_marks_unhealthy_without_auth_notification(
+        self, mock_download, mock_read_config, mock_api, monitor, caplog
+    ):
+        stream = _live_stream("c1", oid="stream-c1", title="Live")
+        mock_api.get_livestream_status.return_value = [stream]
+        mock_api._get_stream_key.side_effect = RPlayBrowserCheckError(
+            "x-browser-check: required"
+        )
+        mock_read_config.return_value = _runtime_config(
+            [CreatorProfile(creator_name="C1", creator_oid="c1")]
+        )
+        monitor.notifier = MagicMock()
+
+        with caplog.at_level(logging.ERROR, logger="Monitor"):
+            monitor.check_live_streams_and_start_download()
+
+        mock_download.assert_not_called()
+        assert monitor.is_healthy is False
+        assert not any(
+            call.args and call.args[0].kind == "auth_failed"
+            for call in monitor.notifier.notify.call_args_list
+        )
+        assert any(
+            "Browser check required" in r.getMessage() for r in caplog.records
+        )
 
 
 class TestCreatorStateTracking:

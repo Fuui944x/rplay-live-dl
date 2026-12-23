@@ -5,8 +5,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from core.rplay import RPlayAPIError, RPlayAuthError, RPlayConnectionError
-from main import _warn_about_orphaned_downloads, main
+from core.rplay import (
+    RPlayAPIError,
+    RPlayAuthError,
+    RPlayBrowserCheckError,
+    RPlayConnectionError,
+)
+from main import _wait_before_fatal_exit, _warn_about_orphaned_downloads, main
 from models.config import AppConfig
 from models.env import EnvConfig
 
@@ -15,6 +20,7 @@ def _patch_main_startup(monkeypatch, *, api_side_effect=None, calls=None):
     """Patch main() deps; optionally record call order in ``calls``."""
     monkeypatch.setenv("REFRESH_TOKEN", "test-token")
     monkeypatch.setenv("USER_OID", "test-oid")
+    monkeypatch.setenv("STARTUP_AUTH_EXIT_DELAY_SECONDS", "0")
     monkeypatch.setattr("main.load_dotenv", lambda: None)
     monkeypatch.setattr(
         EnvConfig,
@@ -264,3 +270,85 @@ def test_main_transient_api_error_continues_to_scheduler(monkeypatch, side_effec
     logger.warning.assert_called()
     logger.error.assert_not_called()
     api.close.assert_called_once_with()
+
+
+def test_main_guest_mode_skips_credential_validation(monkeypatch):
+    api, run_scheduler_mock = _patch_main_startup(monkeypatch)
+    monkeypatch.setenv("AUTH_MODE", "guest")
+    monkeypatch.delenv("REFRESH_TOKEN", raising=False)
+    monkeypatch.delenv("USER_OID", raising=False)
+    notifier = MagicMock()
+    monkeypatch.setattr("main.DiscordNotifier", MagicMock(return_value=notifier))
+
+    main()
+
+    api.validate_credentials.assert_not_called()
+    notifier.notify.assert_not_called()
+    run_scheduler_mock.assert_called_once()
+    api.close.assert_called_once_with()
+
+
+def test_main_browser_check_exits_without_auth_failed_notification(monkeypatch):
+    logger = MagicMock(spec=logging.Logger)
+    api, run_scheduler_mock = _patch_main_startup(
+        monkeypatch,
+        api_side_effect=RPlayBrowserCheckError("x-browser-check: required"),
+    )
+    monkeypatch.setenv("STARTUP_AUTH_EXIT_DELAY_SECONDS", "120")
+    monkeypatch.setattr("main.setup_logger", MagicMock(return_value=logger))
+    notifier = MagicMock()
+    monkeypatch.setattr("main.DiscordNotifier", MagicMock(return_value=notifier))
+    wait_mock = MagicMock()
+    monkeypatch.setattr("main._wait_before_fatal_exit", wait_mock)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 1
+    run_scheduler_mock.assert_not_called()
+    notifier.notify.assert_not_called()
+    wait_mock.assert_called_once_with(120, logger)
+    assert "Browser check required" in str(logger.error.call_args.args[0])
+    api.close.assert_called_once_with()
+
+
+def test_main_auth_failure_waits_before_exit(monkeypatch):
+    logger = MagicMock(spec=logging.Logger)
+    _patch_main_startup(monkeypatch, api_side_effect=RPlayAuthError("rejected"))
+    monkeypatch.setenv("STARTUP_AUTH_EXIT_DELAY_SECONDS", "45")
+    monkeypatch.setattr("main.setup_logger", MagicMock(return_value=logger))
+    wait_mock = MagicMock()
+    monkeypatch.setattr("main._wait_before_fatal_exit", wait_mock)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+
+    assert exc_info.value.code == 1
+    wait_mock.assert_called_once_with(45, logger)
+
+
+def test_wait_before_fatal_exit_zero_is_noop():
+    logger = MagicMock(spec=logging.Logger)
+    _wait_before_fatal_exit(0, logger)
+    logger.warning.assert_not_called()
+
+
+def test_wait_before_fatal_exit_uses_interruptible_event(monkeypatch):
+    import signal
+
+    logger = MagicMock(spec=logging.Logger)
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
+    waits = []
+
+    class _FakeEvent:
+        def set(self):
+            pass
+
+        def wait(self, timeout):
+            waits.append(timeout)
+            return True
+
+    monkeypatch.setattr("main.threading.Event", _FakeEvent)
+    _wait_before_fatal_exit(300, logger)
+    assert waits == [300]
+    assert signal.getsignal(signal.SIGTERM) is orig_sigterm

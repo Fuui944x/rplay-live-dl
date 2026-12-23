@@ -48,7 +48,13 @@ from .logger import bind, clip, setup_logger
 from .notifications import INSUFFICIENT_SPACE_DETAIL, DiscordNotifier
 from .orphan_recovery import install_merge_output_without_overwrite
 from .recording_metadata import recording_metadata, utc_timestamp
-from .rplay import RPlayAPI, RPlayAPIError, RPlayAuthError, RPlayConnectionError
+from .rplay import (
+    RPlayAPI,
+    RPlayAPIError,
+    RPlayAuthError,
+    RPlayBrowserCheckError,
+    RPlayConnectionError,
+)
 from .utils import (
     fit_filename_component_bytes,
     format_merge_failure,
@@ -192,6 +198,7 @@ class LiveStreamMonitor:
         self._monitored_count = 0
         self._last_status: Dict[str, int] = {"active_downloads": 0, "monitored_live": 0}
         self._auth_error_notified = False
+        self._browser_check_notified = False
         # Per cycle only, no TTL: key2 is user-scoped, not creator-scoped.
         self._cycle_stream_key: Optional[str] = None
         self._cycle_key_fetch_auth_failed = False
@@ -342,6 +349,7 @@ class LiveStreamMonitor:
         try:
             self._update_downloaders()
             live_streams = self.api_client.get_livestream_status()
+            self._browser_check_notified = False
             # Recorded before any download starts, so a session that fails fast
             # is judged against the list this very poll read.
             with self._state_lock:
@@ -361,6 +369,13 @@ class LiveStreamMonitor:
                 self._mark_check_succeeded()
         except ConfigError:
             self.logger.warning("Skipping check due to config file error")
+            self._mark_check_failed()
+        except RPlayBrowserCheckError as exc:
+            self._log_browser_check_error(
+                f"Browser check required: {exc}. "
+                "Automatic live detection is blocked by RPlay; "
+                "credentials were not necessarily rejected."
+            )
             self._mark_check_failed()
         except RPlayAuthError as exc:
             self._log_auth_error(
@@ -657,6 +672,14 @@ class LiveStreamMonitor:
         exc: Exception,
     ) -> None:
         self._remove_session(session_key)
+
+        if isinstance(exc, RPlayBrowserCheckError):
+            self._cycle_key_fetch_auth_failed = True
+            self._log_browser_check_error(
+                f"Browser check required while starting {creator_name}: {exc}. "
+                "Credentials were not necessarily rejected."
+            )
+            return
 
         if isinstance(exc, RPlayAuthError):
             self._cycle_key_fetch_auth_failed = True
@@ -1066,6 +1089,12 @@ class LiveStreamMonitor:
             self.notifier.notify(Notification(NotificationKind.AUTH_FAILED))
         log = self.logger.debug if self._auth_error_notified else self.logger.error
         self._auth_error_notified = True
+        log(message)
+
+    def _log_browser_check_error(self, message: str) -> None:
+        """Log browser-check blocks once per streak; repeats go to DEBUG."""
+        log = self.logger.debug if self._browser_check_notified else self.logger.error
+        self._browser_check_notified = True
         log(message)
 
     def _handle_raw_download_failed(self, event: RawDownloadFailed) -> None:
